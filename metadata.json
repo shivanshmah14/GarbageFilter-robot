@@ -1,0 +1,6 @@
+{
+  "name": "Yahboom EcoBot",
+  "description": "Color-based waste sorting robot simulator, HSV calibration tool, and state machine logic tester migrated from yahboom-ecobot.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
