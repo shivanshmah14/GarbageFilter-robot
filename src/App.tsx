@@ -1,15 +1,16 @@
 import React, { useState } from 'react';
-import { Bot, FlaskConical, Sliders, Sparkles } from 'lucide-react';
+import { BookOpen, Bot, FlaskConical, Sliders, Sparkles } from 'lucide-react';
 import { REPO_HSV_RANGES } from './lib/ecobot';
 import { HsvRanges } from './lib/vision';
 import { EcoBotRunner } from './components/EcoBotRunner';
 import { CalibrateTool } from './components/CalibrateTool';
 import { LogicTestRunner } from './components/LogicTestRunner';
 import { DatasetClassifier } from './components/DatasetClassifier';
+import { CodeAcademy } from './components/CodeAcademy';
 
 const STORAGE_KEY = 'yahboom_ecobot_hsv_ranges_v1';
 
-type TabId = 'runner' | 'dataset' | 'calibrate' | 'tests';
+type TabId = 'runner' | 'dataset' | 'calibrate' | 'tests' | 'learn';
 
 function loadInitialRanges(): HsvRanges {
   try {
@@ -98,6 +99,18 @@ export const App: React.FC = () => {
               <FlaskConical className="h-4 w-4" />
               Logic Tests
             </button>
+            <button
+              type="button"
+              onClick={() => setTab('learn')}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium transition ${
+                tab === 'learn'
+                  ? 'bg-emerald-600 text-white'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <BookOpen className="h-4 w-4" />
+              Learn Code
+            </button>
           </nav>
         </div>
       </header>
@@ -109,6 +122,7 @@ export const App: React.FC = () => {
           <CalibrateTool hsvRanges={hsvRanges} onSaveRanges={handleSaveRanges} />
         )}
         {tab === 'tests' && <LogicTestRunner />}
+        {tab === 'learn' && <CodeAcademy />}
       </main>
     </div>
   );

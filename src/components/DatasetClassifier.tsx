@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import JSZip from 'jszip';
 import {
   AlertCircle,
+  BrainCircuit,
   CheckCircle2,
   Cpu,
   Database,
@@ -15,8 +16,12 @@ import {
 import {
   ALL_CATEGORIES,
   CATEGORY_COLORS,
+  CATEGORY_SUBITEMS,
   ObjectCategory,
   ReferenceSample,
+  SubLabelGuess,
+  TrainingProgress,
+  TrainingStats,
   loadHtmlImage,
   sharedLocalClassifier,
 } from '../lib/localClassifier';
@@ -32,6 +37,9 @@ export interface BatchImageItem {
   trainCropBase64: string;
   groundTruth: WasteClass | null;
   predicted: WasteClass | null;
+  subLabel: string | null;
+  subConfidence: number | null;
+  subGuesses: SubLabelGuess[];
   confidence: number | null;
   itemDescription: string | null;
   reason: string | null;
@@ -63,7 +71,7 @@ async function prepareImagePayloads(file: File): Promise<{
       el.src = objectUrl;
     });
 
-    const maxDim = 512;
+    const maxDim = 448;
     const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
     const cw = Math.max(1, Math.round(img.width * scale));
     const ch = Math.max(1, Math.round(img.height * scale));
@@ -78,11 +86,11 @@ async function prepareImagePayloads(file: File): Promise<{
     tCanvas.width = 224;
     tCanvas.height = 224;
     tCanvas.getContext('2d')!.drawImage(img, 0, 0, 224, 224);
-    const trainDataUrl = tCanvas.toDataURL('image/jpeg', 0.95);
+    const trainDataUrl = tCanvas.toDataURL('image/jpeg', 0.92);
     const trainCropBase64 = trainDataUrl.split(',')[1];
 
     return {
-      previewUrl: classifyDataUrl,
+      previewUrl: trainDataUrl,
       classifyBase64,
       trainCropBase64,
     };
@@ -97,7 +105,7 @@ async function fetchUrlAs224Base64(url: string): Promise<string> {
   c.width = 224;
   c.height = 224;
   c.getContext('2d')!.drawImage(img, 0, 0, 224, 224);
-  return c.toDataURL('image/jpeg', 0.95).split(',')[1];
+  return c.toDataURL('image/jpeg', 0.92).split(',')[1];
 }
 
 export const DatasetClassifier: React.FC = () => {
@@ -110,13 +118,30 @@ export const DatasetClassifier: React.FC = () => {
   }>({
     ready: false,
     loading: true,
-    progress: 'Loading local MobileNetV2 & multi-category databases...',
+    progress: 'Loading internet image databases & MobileNetV2...',
     error: null,
   });
-  const [builtinRefs, setBuiltinRefs] = useState<ReferenceSample[]>([]);
+
+  const [allRefs, setAllRefs] = useState<ReferenceSample[]>([]);
   const [showBuiltinDb, setShowBuiltinDb] = useState(true);
   const [dbFilter, setDbFilter] = useState<ObjectCategory | 'all'>('all');
+  const [dbSubFilter, setDbSubFilter] = useState<string>('all');
   const [uploadBucketCategory, setUploadBucketCategory] = useState<ObjectCategory>('plastic');
+  const [uploadSubItem, setUploadSubItem] = useState<string>('plastic bottle');
+  const [expandedItemIds, setExpandedItemIds] = useState<Record<string, boolean>>({});
+
+  const [isTraining, setIsTraining] = useState(false);
+  const [trainProgress, setTrainProgress] = useState<TrainingProgress | null>(null);
+  const [trainStats, setTrainStats] = useState<TrainingStats | null>(null);
+  const [autoRetrainAfterUpload, setAutoRetrainAfterUpload] = useState(true);
+
+  const [uploadProgress, setUploadProgress] = useState<{
+    active: boolean;
+    done: number;
+    total: number;
+    skipped: number;
+    targetLabel: string;
+  } | null>(null);
 
   const [items, setItems] = useState<BatchImageItem[]>([]);
   const [autoClassify, setAutoClassify] = useState(true);
@@ -128,6 +153,39 @@ export const DatasetClassifier: React.FC = () => {
   const [dragActive, setDragActive] = useState(false);
   const cancelRef = useRef(false);
 
+  const syncRefs = () => {
+    setAllRefs([...sharedLocalClassifier.getReferences()]);
+    setTrainStats(sharedLocalClassifier.getTrainingStats());
+  };
+
+  const runTraining = async () => {
+    setIsTraining(true);
+    setTrainProgress(null);
+    try {
+      const stats = await sharedLocalClassifier.trainRecursiveModel((p) => {
+        setTrainProgress(p);
+      });
+      setTrainStats(stats);
+      syncRefs();
+      setModelStatus((prev) => ({
+        ...prev,
+        ready: true,
+        loading: false,
+        progress: `Recursive Model trained on ${stats.totalSamples} database photos (${(
+          stats.overallAccuracy * 100
+        ).toFixed(1)}% accuracy)`,
+        error: null,
+      }));
+    } catch (err) {
+      setModelStatus((prev) => ({
+        ...prev,
+        error: err instanceof Error ? err.message : 'Recursive training failed.',
+      }));
+    } finally {
+      setIsTraining(false);
+    }
+  };
+
   useEffect(() => {
     let mounted = true;
     sharedLocalClassifier
@@ -135,19 +193,47 @@ export const DatasetClassifier: React.FC = () => {
         if (mounted) {
           setModelStatus((prev) => ({
             ...prev,
-            progress: `Indexing 11 built-in databases (${done}/${total})...`,
+            progress: `Indexing internet image databases (${done}/${total})...`,
           }));
         }
       })
-      .then((refs) => {
+      .then(async (refs) => {
         if (!mounted) return;
-        setBuiltinRefs(refs.filter((r) => r.source === 'builtin'));
-        setModelStatus({
-          ready: true,
-          loading: false,
-          progress: `Local MobileNetV2 ready (${refs.length} reference photos across ${ALL_CATEGORIES.length} databases)`,
-          error: null,
-        });
+        setAllRefs([...refs]);
+        const existingStats = sharedLocalClassifier.getTrainingStats();
+        if (existingStats && !sharedLocalClassifier.hasPendingRetrain()) {
+          setTrainStats(existingStats);
+          setModelStatus({
+            ready: true,
+            loading: false,
+            progress: `Recursive Model ready (${refs.length} database photos, ${(
+              existingStats.overallAccuracy * 100
+            ).toFixed(1)}% accuracy)`,
+            error: null,
+          });
+        } else {
+          setModelStatus({
+            ready: true,
+            loading: false,
+            progress: `Training Recursive ML Model on ${refs.length} database photos...`,
+            error: null,
+          });
+          setIsTraining(true);
+          const stats = await sharedLocalClassifier.trainRecursiveModel((p) => {
+            if (mounted) setTrainProgress(p);
+          });
+          if (!mounted) return;
+          setTrainStats(stats);
+          setIsTraining(false);
+          setModelStatus({
+            ready: true,
+            loading: false,
+            progress: `Recursive Model trained on ${stats.totalSamples} database photos (${(
+              stats.overallAccuracy * 100
+            ).toFixed(1)}% accuracy)`,
+            error: null,
+          });
+        }
       })
       .catch((err) => {
         if (!mounted) return;
@@ -158,7 +244,7 @@ export const DatasetClassifier: React.FC = () => {
           error:
             err instanceof Error
               ? err.message
-              : 'Failed to load local MobileNetV2 model.',
+              : 'Failed to load local database & model.',
         });
       });
     return () => {
@@ -173,7 +259,7 @@ export const DatasetClassifier: React.FC = () => {
     cancelRef.current = false;
 
     if (activeEngine === 'local') {
-      await sharedLocalClassifier.ensureModel();
+      await sharedLocalClassifier.ensureTrained();
       for (const current of targetItems) {
         if (cancelRef.current) break;
         setItems((prev) =>
@@ -191,6 +277,9 @@ export const DatasetClassifier: React.FC = () => {
                     ...it,
                     status: 'done',
                     predicted: pred.label,
+                    subLabel: pred.subLabel,
+                    subConfidence: pred.subConfidence,
+                    subGuesses: pred.subGuesses,
                     confidence: pred.confidence,
                     itemDescription: pred.itemDescription,
                     reason: pred.reason,
@@ -268,61 +357,96 @@ export const DatasetClassifier: React.FC = () => {
     setIsRunning(false);
   };
 
-  const ingestFiles = async (fileList: FileList | File[], groundTruth: WasteClass | null) => {
-    const files = Array.from(fileList).filter((f) => f.type.startsWith('image/'));
+  const ingestFiles = async (
+    fileList: FileList | File[],
+    groundTruth: WasteClass | null,
+    subLabelTag?: string
+  ) => {
+    const allSelected = Array.from(fileList);
+    if (allSelected.length === 0) return;
+
+    const imageExtRe = /\.(jpe?g|png|webp|gif|bmp|avif|heic|heif)$/i;
+    const files = allSelected.filter(
+      (f) => f.type.startsWith('image/') || imageExtRe.test(f.name)
+    );
+    const skipped = allSelected.length - files.length;
     if (files.length === 0) return;
 
+    setUploadProgress({
+      active: true,
+      done: 0,
+      total: files.length,
+      skipped,
+      targetLabel: groundTruth ?? 'mixed test batch',
+    });
+
     const prepared: BatchImageItem[] = [];
-    for (const file of files) {
-      try {
-        const payloads = await prepareImagePayloads(file);
-        const id = `${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+    const chunkSize = 6;
 
-        if (groundTruth !== null) {
-          try {
-            const imgEl = await loadHtmlImage(payloads.previewUrl);
-            await sharedLocalClassifier.addUserReference(
-              id,
-              file.name,
-              groundTruth,
-              payloads.previewUrl,
-              imgEl
-            );
-          } catch {
-            // ignore embedding error
+    for (let start = 0; start < files.length; start += chunkSize) {
+      const slice = files.slice(start, start + chunkSize);
+      for (const file of slice) {
+        try {
+          const payloads = await prepareImagePayloads(file);
+          const id = `${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+
+          if (groundTruth !== null) {
+            try {
+              const imgEl = await loadHtmlImage(payloads.previewUrl);
+              await sharedLocalClassifier.addUserReference(
+                id,
+                file.name,
+                groundTruth,
+                payloads.previewUrl,
+                imgEl,
+                subLabelTag
+              );
+            } catch {
+              // ignore embedding error
+            }
           }
-        }
 
-        prepared.push({
-          id,
-          fileName: file.name,
-          previewUrl: payloads.previewUrl,
-          classifyBase64: payloads.classifyBase64,
-          trainCropBase64: payloads.trainCropBase64,
-          groundTruth,
-          predicted: null,
-          confidence: null,
-          itemDescription: null,
-          reason: null,
-          manualOverride: null,
-          status: 'pending',
-        });
-      } catch {
-        // skip unreadable image
+          prepared.push({
+            id,
+            fileName: file.name,
+            previewUrl: payloads.previewUrl,
+            classifyBase64: payloads.classifyBase64,
+            trainCropBase64: payloads.trainCropBase64,
+            groundTruth,
+            predicted: null,
+            subLabel: subLabelTag ?? null,
+            subConfidence: null,
+            subGuesses: [],
+            confidence: null,
+            itemDescription: null,
+            reason: null,
+            manualOverride: null,
+            status: 'pending',
+          });
+        } catch {
+          // skip unreadable image
+        }
       }
+
+      setUploadProgress({
+        active: true,
+        done: Math.min(files.length, start + slice.length),
+        total: files.length,
+        skipped,
+        targetLabel: groundTruth ?? 'mixed test batch',
+      });
+      await new Promise((r) => setTimeout(r, 0));
     }
 
+    setUploadProgress(null);
     if (prepared.length === 0) return;
     setItems((prev) => [...prepared, ...prev]);
 
     if (groundTruth !== null) {
-      const totalRefs = sharedLocalClassifier.getReferences().length;
-      setModelStatus((prev) => ({
-        ...prev,
-        progress: prev.ready
-          ? `Local MobileNetV2 ready (${totalRefs} reference photos across ${ALL_CATEGORIES.length} databases)`
-          : prev.progress,
-      }));
+      syncRefs();
+      if (autoRetrainAfterUpload && engine === 'local') {
+        await runTraining();
+      }
     }
 
     if (autoClassify) {
@@ -362,6 +486,7 @@ export const DatasetClassifier: React.FC = () => {
           target.previewUrl,
           imgEl
         );
+        syncRefs();
       } catch {
         // ignore
       }
@@ -370,12 +495,14 @@ export const DatasetClassifier: React.FC = () => {
 
   const handleRemove = (id: string) => {
     sharedLocalClassifier.removeUserReference(id);
+    syncRefs();
     setItems((prev) => prev.filter((it) => it.id !== id));
   };
 
   const handleClearAll = () => {
     cancelRef.current = true;
     sharedLocalClassifier.clearUserReferences();
+    syncRefs();
     setItems([]);
     setApiError(null);
   };
@@ -385,6 +512,7 @@ export const DatasetClassifier: React.FC = () => {
 
   const handleExportZip = async () => {
     const userExportable = items.filter((it) => effectiveLabel(it) !== null);
+    const builtinRefs = allRefs.filter((r) => r.source === 'builtin');
     if (userExportable.length === 0 && !includeBuiltinInZip) return;
     setIsExporting(true);
     try {
@@ -445,22 +573,34 @@ export const DatasetClassifier: React.FC = () => {
   });
 
   const dbCounts = Object.fromEntries(
-    ALL_CATEGORIES.map((c) => [c, builtinRefs.filter((r) => r.label === c).length])
+    ALL_CATEGORIES.map((c) => [c, allRefs.filter((r) => r.label === c).length])
   ) as Record<ObjectCategory, number>;
 
-  const visibleDbRefs =
-    dbFilter === 'all' ? builtinRefs : builtinRefs.filter((r) => r.label === dbFilter);
+  const userPhotoCount = allRefs.filter((r) => r.source === 'user').length;
+
+  const subItemsInSelectedDb =
+    dbFilter === 'all'
+      ? []
+      : Array.from(
+          new Set(allRefs.filter((r) => r.label === dbFilter).map((r) => r.subLabel))
+        ).sort();
+
+  const visibleDbRefs = allRefs.filter((r) => {
+    if (dbFilter !== 'all' && r.label !== dbFilter) return false;
+    if (dbFilter !== 'all' && dbSubFilter !== 'all' && r.subLabel !== dbSubFilter) return false;
+    return true;
+  });
 
   return (
     <div className="space-y-4">
-      {/* Header / Engine Controls */}
+      {/* Header / Recursive Model Controls */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-900/80 p-3">
         <div>
           <h2 className="font-mono text-sm font-bold text-slate-100">
-            Multi-Category Databases &amp; Offline AI Classifier
+            Database-Only Recursive ML Trainer &amp; Camera Roll Mass Upload
           </h2>
           <p className="text-xs text-slate-400">
-            Preserves your existing plastic/paper/other database and adds food, metal, clothes, human, dog, cat, gun, and knife databases — all usable offline in the camera detector and exportable as a ZIP.
+            Trained exclusively on THIS database (internet images + your Ctrl+A camera-roll uploads). Used directly by the EcoBot camera detector.
           </p>
         </div>
 
@@ -475,8 +615,8 @@ export const DatasetClassifier: React.FC = () => {
                   : 'text-slate-400 hover:text-slate-200'
               }`}
             >
-              <Cpu className="h-3.5 w-3.5" />
-              Local MobileNet (No Key)
+              <BrainCircuit className="h-3.5 w-3.5" />
+              Recursive ML (This DB Only)
             </button>
             <button
               type="button"
@@ -492,42 +632,19 @@ export const DatasetClassifier: React.FC = () => {
             </button>
           </div>
 
-          <label className="flex cursor-pointer items-center gap-2 rounded-lg bg-slate-950 px-3 py-1.5 text-xs text-slate-300">
-            <input
-              type="checkbox"
-              checked={autoClassify}
-              onChange={(e) => setAutoClassify(e.target.checked)}
-              className="accent-emerald-500"
-            />
-            Auto-classify
-          </label>
-
-          {isRunning ? (
-            <button
-              type="button"
-              onClick={() => {
-                cancelRef.current = true;
-              }}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-rose-500"
-            >
+          <button
+            type="button"
+            onClick={() => void runTraining()}
+            disabled={isTraining || allRefs.length === 0}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-purple-600 px-3 py-1.5 text-sm font-semibold text-white hover:bg-purple-500 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            {isTraining ? (
               <Loader2 className="h-4 w-4 animate-spin" />
-              Stop Batch
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={pendingCount > 0 ? handleClassifyPending : handleReclassifyAll}
-              disabled={items.length === 0}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              {engine === 'local' ? (
-                <Cpu className="h-4 w-4" />
-              ) : (
-                <Sparkles className="h-4 w-4" />
-              )}
-              {pendingCount > 0 ? `Classify (${pendingCount})` : 'Re-classify All'}
-            </button>
-          )}
+            ) : (
+              <BrainCircuit className="h-4 w-4" />
+            )}
+            {isTraining ? 'Training Recursive Model...' : 'Train Recursive Model'}
+          </button>
 
           <button
             type="button"
@@ -539,7 +656,7 @@ export const DatasetClassifier: React.FC = () => {
             {isExporting ? 'Zipping...' : 'Export Dataset (.zip)'}
           </button>
 
-          {items.length > 0 && (
+          {(items.length > 0 || userPhotoCount > 0) && (
             <button
               type="button"
               onClick={handleClearAll}
@@ -552,40 +669,112 @@ export const DatasetClassifier: React.FC = () => {
         </div>
       </div>
 
-      {/* Model Status Banner */}
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-900/60 px-3 py-2 text-xs">
-        <div className="flex items-center gap-2">
-          {modelStatus.loading ? (
-            <Loader2 className="h-4 w-4 animate-spin text-emerald-400" />
-          ) : modelStatus.ready ? (
-            <CheckCircle2 className="h-4 w-4 text-emerald-400" />
-          ) : (
-            <AlertCircle className="h-4 w-4 text-rose-400" />
-          )}
-          <span className="font-mono text-slate-200">
-            {modelStatus.error || modelStatus.progress}
+      {/* Model & Recursive Training Status Banner */}
+      <div className="space-y-2 rounded-xl border border-slate-800 bg-slate-900/60 px-3 py-2.5 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            {modelStatus.loading || isTraining ? (
+              <Loader2 className="h-4 w-4 animate-spin text-purple-400" />
+            ) : modelStatus.ready ? (
+              <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+            ) : (
+              <AlertCircle className="h-4 w-4 text-rose-400" />
+            )}
+            <span className="font-mono text-slate-200">
+              {isTraining && trainProgress
+                ? trainProgress.message
+                : modelStatus.error || modelStatus.progress}
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="flex cursor-pointer items-center gap-1.5 text-slate-300">
+              <input
+                type="checkbox"
+                checked={autoRetrainAfterUpload}
+                onChange={(e) => setAutoRetrainAfterUpload(e.target.checked)}
+                className="accent-purple-500"
+              />
+              Auto-retrain after upload
+            </label>
+            <label className="flex cursor-pointer items-center gap-1.5 text-slate-400">
+              <input
+                type="checkbox"
+                checked={autoClassify}
+                onChange={(e) => setAutoClassify(e.target.checked)}
+                className="accent-emerald-500"
+              />
+              Auto-classify
+            </label>
+            <label className="flex cursor-pointer items-center gap-1.5 text-slate-400">
+              <input
+                type="checkbox"
+                checked={includeBuiltinInZip}
+                onChange={(e) => setIncludeBuiltinInZip(e.target.checked)}
+                className="accent-sky-500"
+              />
+              Include web DB in ZIP
+            </label>
+            <button
+              type="button"
+              onClick={() => setShowBuiltinDb((v) => !v)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-800 px-2.5 py-1 font-medium text-slate-200 hover:bg-slate-700"
+            >
+              <Database className="h-3.5 w-3.5 text-emerald-400" />
+              {showBuiltinDb ? 'Hide' : 'Show'} Database ({allRefs.length})
+            </button>
+          </div>
+        </div>
+
+        {isTraining && trainProgress && (
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+            <div
+              className="h-full bg-purple-500 transition-all duration-150"
+              style={{
+                width: `${Math.round(
+                  (((trainProgress.pass - 1) * trainProgress.totalEpochs +
+                    trainProgress.epoch) /
+                    (trainProgress.totalPasses * trainProgress.totalEpochs)) *
+                    100
+                )}%`,
+              }}
+            />
+          </div>
+        )}
+
+        {trainStats && !isTraining && (
+          <div className="flex flex-wrap items-center gap-2 border-t border-slate-800/80 pt-2 font-mono text-[11px] text-slate-300">
+            <span className="rounded bg-purple-500/20 px-2 py-0.5 text-purple-300">
+              Gated Recursive Net (Depth R={trainStats.recursiveDepth}, {trainStats.passes} passes)
+            </span>
+            <span>
+              Database: {trainStats.builtinCount} web + {trainStats.userCount} camera-roll ={' '}
+              {trainStats.totalSamples} photos
+            </span>
+            <span className="text-emerald-400">
+              Trained Accuracy: {(trainStats.overallAccuracy * 100).toFixed(1)}%
+            </span>
+            <span className="text-slate-500">Loss: {trainStats.finalLoss.toFixed(3)}</span>
+          </div>
+        )}
+      </div>
+
+      {uploadProgress && (
+        <div className="flex items-center justify-between rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 font-mono text-xs text-emerald-200">
+          <div className="flex items-center gap-2">
+            <Loader2 className="h-4 w-4 animate-spin" />
+            <span>
+              Mass-uploading into &quot;{uploadProgress.targetLabel}&quot; database:{' '}
+              {uploadProgress.done}/{uploadProgress.total} photos
+              {uploadProgress.skipped > 0
+                ? ` (${uploadProgress.skipped} non-image files skipped)`
+                : ''}
+            </span>
+          </div>
+          <span>
+            {Math.round((uploadProgress.done / Math.max(1, uploadProgress.total)) * 100)}%
           </span>
         </div>
-        <div className="flex items-center gap-3">
-          <label className="flex cursor-pointer items-center gap-1.5 text-slate-400">
-            <input
-              type="checkbox"
-              checked={includeBuiltinInZip}
-              onChange={(e) => setIncludeBuiltinInZip(e.target.checked)}
-              className="accent-sky-500"
-            />
-            Include all 11 built-in databases in ZIP
-          </label>
-          <button
-            type="button"
-            onClick={() => setShowBuiltinDb((v) => !v)}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-slate-800 px-2.5 py-1 font-medium text-slate-200 hover:bg-slate-700"
-          >
-            <Database className="h-3.5 w-3.5 text-emerald-400" />
-            {showBuiltinDb ? 'Hide' : 'Show'} Databases ({builtinRefs.length})
-          </button>
-        </div>
-      </div>
+      )}
 
       {apiError && (
         <div className="flex items-start gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-300">
@@ -593,36 +782,171 @@ export const DatasetClassifier: React.FC = () => {
           <div>
             <div className="font-semibold">Gemini Classification Error</div>
             <div className="mt-0.5 text-rose-200/90">
-              {apiError} — Switch to <span className="font-semibold">Local MobileNet (No Key)</span> above to classify offline without an API key.
+              {apiError} — Switch to <span className="font-semibold">Recursive ML (This DB Only)</span> above to classify offline without an API key.
             </div>
           </div>
         </div>
       )}
 
-      {/* Built-in 11-Category Database Browser */}
-      {showBuiltinDb && builtinRefs.length > 0 && (
+      {/* Mass Upload Camera Roll (Ctrl+A) + Mixed Auto-Classify */}
+      <div className="grid gap-3 lg:grid-cols-12">
+        {/* Mass Upload Into Any Database (Optimized for Camera Roll Search -> Ctrl+A) */}
+        <div className="flex flex-col justify-between rounded-xl border border-emerald-500/40 bg-slate-900 p-4 lg:col-span-6">
+          <div>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
+                <FolderPlus className="h-4 w-4 text-emerald-400" />
+                Camera Roll Mass Upload (Ctrl+A → Database)
+              </div>
+              <span className="rounded bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] text-emerald-300">
+                Saves Locally
+              </span>
+            </div>
+            <p className="mt-1 text-xs text-slate-400">
+              1. Pick a category (e.g. <span className="font-semibold text-amber-300">plastic</span>). 2. Click Upload, search &quot;plastic&quot; in your Camera Roll, press <kbd className="rounded bg-slate-800 px-1 py-0.5 font-mono text-[10px] text-slate-200">Ctrl+A</kbd> (or <kbd className="rounded bg-slate-800 px-1 py-0.5 font-mono text-[10px] text-slate-200">Cmd+A</kbd>) and Open. The recursive model trains directly on your photos!
+            </p>
+            <div className="mt-3 flex flex-wrap gap-1.5">
+              {ALL_CATEGORIES.map((cat) => (
+                <button
+                  key={cat}
+                  type="button"
+                  onClick={() => {
+                    setUploadBucketCategory(cat);
+                    setUploadSubItem(CATEGORY_SUBITEMS[cat][0] ?? cat);
+                  }}
+                  className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-mono text-xs capitalize transition ${
+                    uploadBucketCategory === cat
+                      ? 'bg-slate-700 text-white ring-1 ring-emerald-400'
+                      : 'bg-slate-800 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <span
+                    className="inline-block h-2.5 w-2.5 rounded-xs"
+                    style={{ backgroundColor: CATEGORY_COLORS[cat] }}
+                  />
+                  {cat} ({dbCounts[cat]})
+                </button>
+              ))}
+            </div>
+
+            <div className="mt-2.5 flex flex-wrap items-center gap-2 text-xs">
+              <span className="font-mono text-[11px] text-slate-400">Everyday item tag:</span>
+              <select
+                value={uploadSubItem}
+                onChange={(e) => setUploadSubItem(e.target.value)}
+                className="rounded-md border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-xs text-slate-200"
+              >
+                {CATEGORY_SUBITEMS[uploadBucketCategory].map((sub) => (
+                  <option key={sub} value={sub}>
+                    {sub}
+                  </option>
+                ))}
+                <option value={uploadBucketCategory}>general {uploadBucketCategory}</option>
+              </select>
+            </div>
+          </div>
+
+          <label className="mt-4 inline-flex w-full cursor-pointer items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-emerald-500">
+            <FolderPlus className="h-4 w-4" />
+            Ctrl+A Mass Upload &quot;{uploadSubItem}&quot; into &quot;{uploadBucketCategory}&quot; DB
+            <input
+              type="file"
+              accept="image/*"
+              multiple
+              onChange={(e) => {
+                if (e.target.files) {
+                  void ingestFiles(e.target.files, uploadBucketCategory, uploadSubItem);
+                }
+                e.target.value = '';
+              }}
+              className="hidden"
+            />
+          </label>
+        </div>
+
+        {/* Mixed Test Dropzone */}
+        <div
+          onDragOver={(e) => {
+            e.preventDefault();
+            setDragActive(true);
+          }}
+          onDragLeave={() => setDragActive(false)}
+          onDrop={handleDrop}
+          className={`flex flex-col items-center justify-center rounded-xl border-2 border-dashed p-6 text-center transition lg:col-span-6 ${
+            dragActive
+              ? 'border-emerald-400 bg-emerald-500/10'
+              : 'border-slate-700 bg-slate-900/50 hover:border-slate-600'
+          }`}
+        >
+          <Upload className="mb-2 h-7 w-7 text-sky-400" />
+          <div className="text-sm font-semibold text-slate-100">
+            Test Mixed Photos Against Trained Recursive Model
+          </div>
+          <p className="mt-1 text-xs text-slate-400">
+            Drop or select unlabeled photos to test what the trained recursive database model predicts across all {ALL_CATEGORIES.length} categories.
+          </p>
+          <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
+            <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-slate-800 px-3.5 py-2 text-xs font-semibold text-slate-100 ring-1 ring-slate-700 hover:bg-slate-700">
+              <Upload className="h-3.5 w-3.5 text-sky-400" />
+              Select Mixed Test Photos
+              <input
+                type="file"
+                accept="image/*"
+                multiple
+                onChange={(e) => {
+                  if (e.target.files) void ingestFiles(e.target.files, null);
+                  e.target.value = '';
+                }}
+                className="hidden"
+              />
+            </label>
+
+            {items.length > 0 && (
+              <button
+                type="button"
+                onClick={pendingCount > 0 ? handleClassifyPending : handleReclassifyAll}
+                disabled={isRunning}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-2 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-40"
+              >
+                <Cpu className="h-3.5 w-3.5" />
+                {pendingCount > 0 ? `Classify (${pendingCount})` : 'Re-classify Batch'}
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Built-in + User Combined 11-Category Database Browser */}
+      {showBuiltinDb && allRefs.length > 0 && (
         <div className="rounded-xl border border-slate-800 bg-slate-900 p-3">
           <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
             <span className="font-mono text-xs font-semibold text-slate-100">
-              Built-in Multi-Category Image Databases ({ALL_CATEGORIES.length} classes, {builtinRefs.length} photos)
+              Active Training Database ({ALL_CATEGORIES.length} classes, {allRefs.length} total photos
+              {userPhotoCount > 0 ? ` • ${userPhotoCount} from your Camera Roll` : ''})
             </span>
             <div className="flex flex-wrap items-center gap-1">
               <button
                 type="button"
-                onClick={() => setDbFilter('all')}
+                onClick={() => {
+                  setDbFilter('all');
+                  setDbSubFilter('all');
+                }}
                 className={`rounded-md px-2 py-1 font-mono text-[11px] ${
                   dbFilter === 'all'
                     ? 'bg-emerald-600 text-white'
                     : 'bg-slate-800 text-slate-400 hover:text-slate-200'
                 }`}
               >
-                all ({builtinRefs.length})
+                all ({allRefs.length})
               </button>
               {ALL_CATEGORIES.map((k) => (
                 <button
                   key={k}
                   type="button"
-                  onClick={() => setDbFilter(k)}
+                  onClick={() => {
+                    setDbFilter(k);
+                    setDbSubFilter('all');
+                  }}
                   className={`inline-flex items-center gap-1.5 rounded-md px-2 py-1 font-mono text-[11px] capitalize ${
                     dbFilter === k
                       ? 'bg-slate-700 text-white ring-1 ring-slate-500'
@@ -639,12 +963,50 @@ export const DatasetClassifier: React.FC = () => {
             </div>
           </div>
 
+          {subItemsInSelectedDb.length > 1 && (
+            <div className="mb-2.5 flex flex-wrap items-center gap-1 border-t border-slate-800 pt-2">
+              <span className="mr-1 font-mono text-[10px] uppercase text-slate-400">
+                {dbFilter} items:
+              </span>
+              <button
+                type="button"
+                onClick={() => setDbSubFilter('all')}
+                className={`rounded px-2 py-0.5 font-mono text-[10px] ${
+                  dbSubFilter === 'all'
+                    ? 'bg-slate-700 text-white'
+                    : 'bg-slate-800 text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                all {dbFilter}
+              </button>
+              {subItemsInSelectedDb.map((sub) => {
+                const cnt = allRefs.filter(
+                  (r) => r.label === dbFilter && r.subLabel === sub
+                ).length;
+                return (
+                  <button
+                    key={sub}
+                    type="button"
+                    onClick={() => setDbSubFilter(sub)}
+                    className={`rounded px-2 py-0.5 font-mono text-[10px] capitalize ${
+                      dbSubFilter === sub
+                        ? 'bg-emerald-600 text-white'
+                        : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                    }`}
+                  >
+                    {sub} ({cnt})
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
           <div className="grid max-h-64 grid-cols-4 gap-2 overflow-y-auto pr-1 sm:grid-cols-6 md:grid-cols-9 lg:grid-cols-12">
-            {visibleDbRefs.map((ref) => (
+            {visibleDbRefs.slice(0, 120).map((ref) => (
               <div
                 key={ref.id}
                 className="relative aspect-square overflow-hidden rounded-lg border border-slate-800 bg-black"
-                title={`${ref.label}: ${ref.fileName}`}
+                title={`${ref.label} → ${ref.subLabel} (${ref.source}): ${ref.fileName}`}
               >
                 <img
                   src={ref.url}
@@ -653,109 +1015,32 @@ export const DatasetClassifier: React.FC = () => {
                   loading="lazy"
                 />
                 <span
-                  className="absolute bottom-1 left-1 rounded px-1 py-0.5 font-mono text-[9px] font-bold uppercase text-slate-950"
+                  className="absolute bottom-1 left-1 max-w-[90%] truncate rounded px-1 py-0.5 font-mono text-[9px] font-bold uppercase text-slate-950"
                   style={{ backgroundColor: CATEGORY_COLORS[ref.label] }}
                 >
-                  {ref.label}
+                  {dbFilter === 'all' ? ref.label : ref.subLabel}
                 </span>
+                {ref.source === 'user' && (
+                  <span className="absolute right-1 top-1 rounded bg-emerald-500/90 px-1 py-0.5 font-mono text-[8px] font-bold uppercase text-slate-950">
+                    YOU
+                  </span>
+                )}
               </div>
             ))}
           </div>
+          {visibleDbRefs.length > 120 && (
+            <div className="mt-1.5 font-mono text-[11px] text-slate-500">
+              Showing first 120 of {visibleDbRefs.length} images in &quot;{dbFilter}&quot; (all {visibleDbRefs.length} are used in training).
+            </div>
+          )}
         </div>
       )}
-
-      {/* Mass Upload Dropzone + Custom Target Database Bucket */}
-      <div className="grid gap-3 lg:grid-cols-12">
-        <div
-          onDragOver={(e) => {
-            e.preventDefault();
-            setDragActive(true);
-          }}
-          onDragLeave={() => setDragActive(false)}
-          onDrop={handleDrop}
-          className={`flex flex-col items-center justify-center rounded-xl border-2 border-dashed p-6 text-center transition lg:col-span-6 ${
-            dragActive
-              ? 'border-emerald-400 bg-emerald-500/10'
-              : 'border-slate-700 bg-slate-900/50 hover:border-slate-600'
-          }`}
-        >
-          <Upload className="mb-2 h-7 w-7 text-emerald-400" />
-          <div className="text-sm font-semibold text-slate-100">
-            Drop Mixed Photos Here (Auto-Classify Across All 11 Databases)
-          </div>
-          <p className="mt-1 text-xs text-slate-400">
-            Select dozens or hundreds of photos — classified offline with MobileNetV2 across plastic, paper, food, metal, clothes, human, dog, cat, gun, knife &amp; other.
-          </p>
-          <label className="mt-3 inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-500">
-            <Upload className="h-3.5 w-3.5" />
-            Select Mixed Pictures
-            <input
-              type="file"
-              accept="image/*"
-              multiple
-              onChange={(e) => {
-                if (e.target.files) void ingestFiles(e.target.files, null);
-                e.target.value = '';
-              }}
-              className="hidden"
-            />
-          </label>
-        </div>
-
-        {/* Add Mass Labeled Photos to Any Database */}
-        <div className="flex flex-col justify-between rounded-xl border border-slate-800 bg-slate-900 p-4 lg:col-span-6">
-          <div>
-            <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
-              <FolderPlus className="h-4 w-4 text-emerald-400" />
-              Mass Upload Into a Specific Database
-            </div>
-            <p className="mt-1 text-xs text-slate-400">
-              Pick any category below and mass-upload photos to teach the local MobileNet classifier immediately (and test accuracy).
-            </p>
-            <div className="mt-3 flex flex-wrap gap-1.5">
-              {ALL_CATEGORIES.map((cat) => (
-                <button
-                  key={cat}
-                  type="button"
-                  onClick={() => setUploadBucketCategory(cat)}
-                  className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-mono text-xs capitalize transition ${
-                    uploadBucketCategory === cat
-                      ? 'bg-slate-700 text-white ring-1 ring-emerald-400'
-                      : 'bg-slate-800 text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  <span
-                    className="inline-block h-2.5 w-2.5 rounded-xs"
-                    style={{ backgroundColor: CATEGORY_COLORS[cat] }}
-                  />
-                  {cat}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <label className="mt-4 inline-flex w-full cursor-pointer items-center justify-center gap-2 rounded-lg bg-slate-800 px-4 py-2.5 text-xs font-semibold text-slate-100 ring-1 ring-slate-700 hover:bg-slate-700">
-            <FolderPlus className="h-4 w-4 text-emerald-400" />
-            Upload Photos to &quot;{uploadBucketCategory}&quot; Database
-            <input
-              type="file"
-              accept="image/*"
-              multiple
-              onChange={(e) => {
-                if (e.target.files) void ingestFiles(e.target.files, uploadBucketCategory);
-                e.target.value = '';
-              }}
-              className="hidden"
-            />
-          </label>
-        </div>
-      </div>
 
       {/* Uploaded Summary */}
       {items.length > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-900 p-3 text-xs">
           <div className="font-mono text-slate-200">
-            Uploaded: <span className="font-bold">{items.length}</span>
+            Session Uploads: <span className="font-bold">{items.length}</span>
             {accuracyPct !== null && (
               <span className="ml-3 text-emerald-400">
                 Accuracy on labeled batch: {accuracyPct}% ({correctCount}/{evaluated.length})
@@ -800,7 +1085,7 @@ export const DatasetClassifier: React.FC = () => {
       {/* Uploaded Image Grid */}
       {filteredItems.length > 0 && (
         <div className="grid gap-3 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4">
-          {filteredItems.map((it) => {
+          {filteredItems.slice(0, 60).map((it) => {
             const active = effectiveLabel(it);
             const isMismatch =
               it.groundTruth !== null &&
@@ -850,22 +1135,52 @@ export const DatasetClassifier: React.FC = () => {
                     </div>
 
                     {it.status === 'done' && active && (
-                      <div className="mt-1.5 space-y-1">
+                      <div className="mt-1.5 space-y-1.5">
                         <div className="flex items-center justify-between text-xs">
-                          <span
-                            className="rounded px-1.5 py-0.5 font-mono font-bold uppercase text-slate-950"
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedItemIds((prev) => ({
+                                ...prev,
+                                [it.id]: !prev[it.id],
+                              }))
+                            }
+                            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono font-bold uppercase text-slate-950 transition hover:brightness-110"
                             style={{ backgroundColor: CATEGORY_COLORS[active] }}
+                            title="Click to see specific object prediction"
                           >
                             {active}
-                            {it.manualOverride ? ' (edited)' : ''}
-                          </span>
+                            {it.manualOverride ? ' (edited)' : ''} ▾
+                          </button>
                           <span className="font-mono text-slate-400">
                             {((it.confidence ?? 0) * 100).toFixed(0)}%
                           </span>
                         </div>
-                        {it.itemDescription && (
-                          <div className="text-xs font-medium text-slate-200">
-                            {it.itemDescription}
+                        {expandedItemIds[it.id] && it.subLabel && (
+                          <div className="rounded-lg border border-slate-700 bg-slate-950 p-2 font-mono text-[11px]">
+                            <div className="text-slate-200">
+                              Model thinks:{' '}
+                              <span className="font-bold uppercase text-emerald-300">
+                                {it.subLabel}
+                              </span>{' '}
+                              {it.subConfidence !== null && (
+                                <span className="text-slate-400">
+                                  ({(it.subConfidence * 100).toFixed(0)}%)
+                                </span>
+                              )}
+                            </div>
+                            {it.subGuesses.length > 1 && (
+                              <div className="mt-1 flex flex-wrap gap-1">
+                                {it.subGuesses.slice(0, 4).map((g) => (
+                                  <span
+                                    key={g.subLabel}
+                                    className="rounded bg-slate-800 px-1 py-0.5 text-[10px] text-slate-300"
+                                  >
+                                    {g.subLabel} {(g.confidence * 100).toFixed(0)}%
+                                  </span>
+                                ))}
+                              </div>
+                            )}
                           </div>
                         )}
                         {it.reason && (

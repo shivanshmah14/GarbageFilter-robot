@@ -1,4 +1,5 @@
 import express from 'express';
+import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
@@ -43,7 +44,7 @@ async function classifyWithRetry(
             {
               text:
                 'Classify the main object in this photo into one of these exact labels: ' +
-                '"plastic", "paper", "food", "metal", "clothes", "human", "dog", "cat", "gun", "knife", or "none".',
+                '"plastic", "paper", "food", "metal", "clothes", "electronics", "human", "dog", "cat", "gun", "knife", or "none".',
             },
           ],
         },
@@ -59,7 +60,7 @@ async function classifyWithRetry(
               label: {
                 type: Type.STRING,
                 description:
-                  'Must be exactly one of: plastic, paper, food, metal, clothes, human, dog, cat, gun, knife, none.',
+                  'Must be exactly one of: plastic, paper, food, metal, clothes, electronics, human, dog, cat, gun, knife, none.',
               },
               confidence: {
                 type: Type.NUMBER,
@@ -93,6 +94,7 @@ async function classifyWithRetry(
         'food',
         'metal',
         'clothes',
+        'electronics',
         'human',
         'dog',
         'cat',
@@ -141,6 +143,32 @@ async function startServer() {
     res.json({ ok: true });
   });
 
+  const ALLOWED_SOURCE_FILES = new Map<string, string>([
+    ['src/lib/localClassifier.ts', path.join(__dirname, 'src', 'lib', 'localClassifier.ts')],
+    ['src/components/EcoBotRunner.tsx', path.join(__dirname, 'src', 'components', 'EcoBotRunner.tsx')],
+    ['src/components/DatasetClassifier.tsx', path.join(__dirname, 'src', 'components', 'DatasetClassifier.tsx')],
+    ['src/lib/ecobot.ts', path.join(__dirname, 'src', 'lib', 'ecobot.ts')],
+    ['src/lib/vision.ts', path.join(__dirname, 'src', 'lib', 'vision.ts')],
+    ['src/lib/simulator.ts', path.join(__dirname, 'src', 'lib', 'simulator.ts')],
+    ['server.ts', path.join(__dirname, 'server.ts')],
+    ['vite.config.ts', path.join(__dirname, 'vite.config.ts')],
+  ]);
+
+  app.get('/api/source', async (req, res) => {
+    const fileKey = typeof req.query.file === 'string' ? req.query.file : '';
+    const resolved = ALLOWED_SOURCE_FILES.get(fileKey);
+    if (!resolved) {
+      res.status(404).json({ error: 'File not in allowlist.' });
+      return;
+    }
+    try {
+      const content = await fs.readFile(resolved, 'utf8');
+      res.json({ file: fileKey, content });
+    } catch {
+      res.status(500).json({ error: 'Unable to read source file.' });
+    }
+  });
+
   app.post('/api/classify', async (req, res) => {
     try {
       const { mimeType, data } = req.body as {
@@ -169,9 +197,52 @@ async function startServer() {
   });
 
   if (process.env.NODE_ENV !== 'production') {
+    app.get('/@vite/client', (_req, res) => {
+      res.type('application/javascript').send(`
+const sheetsMap = new Map();
+export function updateStyle(id, content) {
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement('style');
+    style.setAttribute('type', 'text/css');
+    style.setAttribute('data-vite-dev-id', id);
+    style.textContent = content;
+    document.head.appendChild(style);
+    sheetsMap.set(id, style);
+  } else {
+    style.textContent = content;
+  }
+}
+export function removeStyle(id) {
+  const style = sheetsMap.get(id);
+  if (style) {
+    style.remove();
+    sheetsMap.delete(id);
+  }
+}
+export function createHotContext() {
+  return {
+    accept() {},
+    acceptExports() {},
+    dispose() {},
+    prune() {},
+    invalidate() {},
+    decline() {},
+    on() {},
+    off() {},
+    send() {},
+    data: {},
+  };
+}
+export function injectQuery(url) {
+  return url;
+}
+export const ErrorOverlay = typeof HTMLElement !== 'undefined' ? class extends HTMLElement {} : class {};
+`);
+    });
     const { createServer } = await import('vite');
     const vite = await createServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false },
       appType: 'spa',
     });
     app.use(vite.middlewares);
